@@ -1,0 +1,8 @@
+node_modules/
+.env
+state/
+*.db
+*.db-wal
+*.db-shm
+line-storage.json
+people/

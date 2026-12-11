@@ -1,0 +1,11 @@
+.git
+.gitignore
+node_modules
+test
+people
+state
+.env
+*.db
+deploy.sh
+tutorial.md
+README.md
