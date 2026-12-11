@@ -15,6 +15,7 @@ const db = openWritable(join(mkdtempSync(join(tmpdir(), "da-srv-")), "t.db"));
 upsertChat(db, "c1", "Family", "GROUP");
 insertMessage(db, { id: "1", chat_mid: "c1", sender_mid: "uA", created_at: Date.UTC(2026, 11, 11), content_type: "NONE", text: "dinner", raw_json: "{}" });
 setState(db, "heartbeat", String(Date.UTC(2026, 11, 11, 0, 1)));
+setState(db, "allowlist", JSON.stringify(["c1"]));
 
 const calls = { sync: 0, login: 0 };
 let syncExit = 0;
@@ -145,4 +146,13 @@ test("errors that are not Error objects (null, string) are reported safely: logi
     assert.equal(r.status, 500);
     assert.equal((await fetch(`${u}/health`)).status, 200);
   } finally { app.closeAllConnections(); app.close(); }
+});
+
+test("login page: the script is valid JavaScript and the done box links to the settings page", async () => {
+  const html = await (await fetch(`${base}/login/${S.loginSecret}`)).text();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 1);
+  assert.doesNotThrow(() => new Function(scripts[0]));
+  assert.match(html, /前往設定頁/);
+  assert.match(html, /replace\('\/login\/','\/settings\/'\)/);
 });

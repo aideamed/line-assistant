@@ -35,7 +35,7 @@ t("insertMessage dedups by id and keeps chat counters right even when inserted o
   const [c] = await st.listChats();
   assert.deepEqual([c.mid, c.message_count, c.last_message_at], ["c1", 2, 2_000]);
   assert.equal((await st.getMessages({ chatMid: "c1", limit: 10 }))[1].text, "second");
-  assert.equal((await st.getStatus()).counts.messages, 2);
+  assert.equal((await st.listDirectory()).reduce((a, c) => a + c.message_count, 0), 2);
 });
 
 t("chats and contacts: upsert keeps name on null, missingContacts, names joined into messages", async () => {
@@ -158,4 +158,29 @@ t("FirestoreStorage: a legacy doc (kv = one JSON string) is converted on load an
   const b = await new FirestoreStorage(fs).load();
   assert.equal(await b.get("authToken"), "legacy");
   assert.equal(await b.get("reqseq"), "{\"talk\":1}");
+});
+
+t("allowlist support: directory keeps last activity of unstored chats; list/search honour `allow`; purge deletes more than 400 messages in batches and fixes counters", async () => {
+  const st = new FirestoreStore(fresh());
+  await st.upsertChat("c1", "Keep", "GROUP");
+  await st.upsertChat("c2", "Drop", "GROUP");
+  await st.ensureChat("c3", "USER"); // known only through activity
+  for (let i = 0; i < 850; i++) await st.insertMessage(msg(`d${i}`, "c2", 1_000 + i, i % 2 ? "needle" : "hay")); // >2 batches of 400
+  await st.insertMessage(msg("k1", "c1", 5_000, "needle keep"));
+  await st.touchChats([{ mid: "c3", at: 9_000 }, { mid: "c3", at: 8_000 }]);
+  await st.touchChats([{ mid: "c3", at: 7_000 }]); // never goes backwards
+  const dir = Object.fromEntries((await st.listDirectory()).map((d) => [d.mid, d.last_activity_at]));
+  assert.deepEqual(dir, { c1: 5_000, c2: 1_849, c3: 9_000 });
+  assert.deepEqual((await st.listChats(undefined, (m) => m === "c1")).map((c) => c.mid), ["c1"]);
+  assert.deepEqual(await st.listChats(undefined, () => false), []);
+  const s = await st.searchMessages({ keyword: "needle", limit: 1000, readable: (m) => m === "c1" });
+  assert.deepEqual(s.rows.map((r) => r.id), ["k1"]);
+  assert.deepEqual(await st.countMessages(["c1", "c2"]), { c1: 1, c2: 850 });
+
+  assert.deepEqual(await st.purgeChatMessages(["c2"]), { deleted: 850, finished: true });
+  assert.deepEqual(await st.countMessages(["c1", "c2"]), { c1: 1, c2: 0 });
+  const c2 = (await st.listChats(undefined, (m) => m === "c2"))[0];
+  assert.deepEqual([c2.message_count, c2.last_message_at], [0, null]);
+  assert.equal((await st.getMessages({ chatMid: "c1", limit: 10 })).length, 1); // other chats untouched
+  assert.deepEqual(await st.purgeChatMessages(["c2"]), { deleted: 0, finished: true }); // nothing left
 });

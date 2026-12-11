@@ -20,7 +20,7 @@ export interface SyncRes {
 export interface OnceDeps {
   sync(o: { revision: Rev; globalRev: Rev; individualRev: Rev; limit: number; timeout: number }): Promise<SyncRes>;
   /** decrypt + INSERT OR IGNORE. Must have written to the DB when it resolves. */
-  storeMessage(raw: Message): Promise<{ isNew: boolean; decryptFailed: boolean; chatMid: string }>;
+  storeMessage(raw: Message): Promise<{ isNew: boolean; decryptFailed: boolean; chatMid: string; skipped?: boolean; firstSeen?: boolean }>;
   /** group created / renamed / joined: refresh that chat's row */
   onChatEvent(chatMid: string): Promise<void>;
   /** chats + contacts directory refresh; returns every chat mid to backfill */
@@ -28,6 +28,8 @@ export interface OnceDeps {
   backfillChat(mid: string): Promise<{ added: number }>;
   /** resolve names for chats first seen through messages */
   fillNames(chatMids: string[]): Promise<void>;
+  /** runs before each progress save (writes the last-activity times of chats that are not stored) */
+  beforeSave?(): Promise<void>;
   /** extra state to write together with each batch's saveState (e.g. last_message_at); called once per save */
   extraState?(): Record<string, string>;
   now(): number;
@@ -76,6 +78,10 @@ async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: numb
   const r: OnceResult = { opsCount: 0, newMessages: 0, undecryptable: 0, gap: false, firstRun, backfilled: 0, backfillLeft: 0, truncated: false, ms: 0 };
   const unnamed = new Set<string>();
   let wantFull = (await st.getState("backfill_requested")) === "1";
+  // last-activity times are informational: a failed write must never stop the sync; they stay in memory and go out with the next save
+  const flushActivity = async () => {
+    try { await deps.beforeSave?.(); } catch (e) { deps.log(`activity flush failed (kept for the next save): ${(e as Error)?.name ?? "Error"}`); }
+  };
 
   for (let i = 0; i < 1000; i++) {
     if (left() <= 0) { r.truncated = true; break; }
@@ -102,7 +108,9 @@ async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: numb
       const t = String(op.type);
       if (MSG_OPS.has(t) && op.message) {
         const m = await deps.storeMessage(op.message); // data first ...
-        if (m.isNew) { r.newMessages++; unnamed.add(m.chatMid); }
+        if (m.isNew) r.newMessages++;
+        // a chat first seen through a message needs its name once (the settings page lists it); chats we do not store are NOT retried every run
+        if (m.isNew || m.firstSeen) unnamed.add(m.chatMid);
         if (m.decryptFailed) r.undecryptable++;
       } else if (CHAT_OPS.has(t) && op.param1) {
         await deps.onChatEvent(op.param1);
@@ -112,6 +120,7 @@ async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: numb
     r.opsCount += ops.length;
 
     // ... then progress, for the whole batch. A crash before this line just re-fetches the batch (dedup by message id).
+    await flushActivity();
     await st.saveState({
       talk_revision: String(revision), talk_global_rev: String(globalRev), talk_individual_rev: String(individualRev),
       ...(wantFull ? { backfill_requested: "1" } : {}),
@@ -142,12 +151,14 @@ async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: numb
     }));
     pending.splice(0, batch.length);
     r.backfilled += batch.length;
+    await flushActivity();
     await st.saveState({ backfill_pending: JSON.stringify(pending), heartbeat: String(deps.now()), ...deps.extraState?.() }); // one write per batch, not per chat
   }
   r.backfillLeft = pending.length;
   if (pending.length) r.truncated = true;
 
   r.ms = deps.now() - startedAt;
+  await flushActivity();
   await st.saveState({
     last_run_at: String(deps.now()), last_run_ms: String(r.ms), ops_count: String(r.opsCount),
     new_messages: String(r.newMessages), last_run_gap: r.gap ? "1" : "0", heartbeat: String(deps.now()), last_error: "",

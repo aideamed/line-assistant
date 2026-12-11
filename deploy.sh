@@ -118,6 +118,7 @@ else
     0) ;;
     3) echo "另一個登入正在進行中。請等 2 分鐘，再重新執行 bash deploy.sh 就可以了。" ;;
     4) echo "伺服器正在同步訊息。請等 1 分鐘，再重新執行 bash deploy.sh 就可以了。" ;;
+    5) echo "伺服器正在儲存設定。請等 1 分鐘，再重新執行 bash deploy.sh 就可以了。" ;;
     *) echo "這次沒有登入成功（可能是逾時沒掃）。沒關係，重新執行 bash deploy.sh 就會再出現一次 QR 碼。" ;;
   esac
 fi
@@ -131,6 +132,9 @@ LINE 助理：資訊（這個檔案等同鑰匙，不要給別人）
 
 Claude 網頁版連接器網址：
 ${URL}/mcp/${MCP_PATH_SECRET}
+
+設定 AI 可以讀哪些聊天室（白名單或黑名單；第一次一定要設定，否則 AI 讀不到任何聊天室）：
+${URL}/settings/${LOGIN_SECRET}
 
 LINE 登入網頁（LINE 被登出時，用電腦打開它重新掃 QR）：
 ${URL}/login/${LOGIN_SECRET}
@@ -152,8 +156,11 @@ cat <<MSG
   到 Claude > 設定 > 連接器 > 新增自訂連接器，把上面這一整條貼上。
   這個網址等同鑰匙，不要給別人。
 
+  設定 AI 可以讀哪些聊天室（白名單或黑名單）：${URL}/settings/${LOGIN_SECRET}
+  （第一次一定要設定，否則 AI 讀不到任何聊天室）
+
 └──────────────────────────────────────────────────────────────┘
 
-其他資訊（LINE 登入網頁、Claude Code 指令）存在 ${INFO}
+其他資訊（LINE 登入網頁、Claude Code 指令，以及上面兩個網址）存在 ${INFO}
 要更新版本時，重新執行 bash deploy.sh 即可。
 MSG

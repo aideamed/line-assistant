@@ -6,6 +6,7 @@ import { renderSVG, renderUnicodeCompact } from "uqr";
 import { serveMcp, tokenOk } from "./mcp.ts";
 import { briefError } from "./convert.ts"; // type-only dependency on linejs
 import { fmtTime } from "./db.ts";
+import { handleSettings } from "./settings.ts";
 import type { Store } from "./store.ts";
 
 export interface AppDeps {
@@ -42,10 +43,11 @@ export function createApp(d: AppDeps): Server {
   checkSecrets(d.secrets);
   let syncing = false;
   let loggingIn = false;
+  let savingSettings = false;
 
   const handleSync = async (req: IncomingMessage, res: ServerResponse) => {
     if (req.method !== "POST" || !safeEq(req.headers["x-sync-secret"] as string | undefined, d.secrets.syncSecret)) return reply(res, 403, "forbidden");
-    if (syncing || loggingIn) return reply(res, 409, JSON.stringify({ ok: false, busy: true }), "application/json");
+    if (syncing || loggingIn || savingSettings) return reply(res, 409, JSON.stringify({ ok: false, busy: true }), "application/json");
     syncing = true;
     const t = Date.now();
     try {
@@ -58,7 +60,7 @@ export function createApp(d: AppDeps): Server {
     if (req.method !== "GET") return reply(res, 405);
     if (rest === "") return reply(res, 200, LOGIN_HTML, "text/html; charset=utf-8");
     if (rest !== "/events") return reply(res, 404);
-    if (syncing || loggingIn) return reply(res, 409, loggingIn ? "busy-login" : "busy-sync"); // deploy.sh tells the two apart
+    if (syncing || loggingIn || savingSettings) return reply(res, 409, loggingIn ? "busy-login" : syncing ? "busy-sync" : "busy-settings"); // deploy.sh tells them apart
     loggingIn = true;
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
     const ev = (name: string, data: unknown) => res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -97,9 +99,12 @@ export function createApp(d: AppDeps): Server {
         if (!tokenOk(req.headers.authorization, d.secrets.mcpToken)) return reply(res, 401, "", "text/plain", { "www-authenticate": "Bearer" });
         return await serveMcp(req, res, () => d.store);
       }
-      const m = /^\/(mcp|login)\/([^/]+)(\/.*)?$/.exec(path);
+      const m = /^\/(mcp|login|settings)\/([^/]+)(\/.*)?$/.exec(path);
       if (m && m[1] === "mcp" && !m[3] && safeEq(m[2], d.secrets.mcpPathSecret)) return await serveMcp(req, res, () => d.store);
       if (m && m[1] === "login" && safeEq(m[2], d.secrets.loginSecret)) return await handleLogin(req, res, m[3] ?? "");
+      if (m && m[1] === "settings" && safeEq(m[2], d.secrets.loginSecret)) { // same secret as the login page
+        return await handleSettings({ store: d.store, busy: () => syncing || loggingIn || savingSettings, hold: (on) => { savingSettings = on; } }, req, res, m[3] ?? "", reply);
+      }
       reply(res, 404, "not found");
     } catch (e) {
       console.error(`request failed: ${briefError(e)}`);
@@ -135,7 +140,7 @@ go.onclick=()=>{
     const p=document.getElementById('pinbox'); if(p)p.innerHTML='<div class="box">手機上出現輸入視窗時，請輸入這組數字：</div><div id="pin">'+d.pin+'</div>'});
   es.addEventListener('progress',e=>{box(JSON.parse(e.data).text)});
   es.addEventListener('done',e=>{done=true;es.close();const d=JSON.parse(e.data);
-    box('已完成。登入帳號：<b>'+d.displayName.replace(/[<>&]/g,'')+'</b><br>可以關掉這個頁面了。之後每 5 分鐘會自動同步。','ok')});
+    box('已完成。登入帳號：<b>'+d.displayName.replace(/[<>&]/g,'')+'</b><br>下一步：請到設定頁決定 AI 可以讀哪些聊天室（白名單或黑名單；設定之前，AI 讀不到任何聊天室）。之後每 5 分鐘會自動同步。<p style="text-align:center"><a class="btn" href="'+location.pathname.replace('/login/','/settings/').replace(/\\/$/,'')+'">前往設定頁</a></p>','ok')});
   es.addEventListener('fail',e=>{done=true;es.close();box('登入沒有成功：'+JSON.parse(e.data).message.replace(/[<>&]/g,'')+'<br>請重新整理頁面再試一次。','err')});
   es.onerror=()=>{if(!done){es.close();box('連線中斷了。請重新整理頁面再試一次。','err')}};
 };

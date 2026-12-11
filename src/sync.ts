@@ -6,9 +6,11 @@ import { BaseClient } from "@evex-dev/linejs/base";
 import type { Message, Operation } from "@evex-dev/linejs-types";
 import { renderUnicodeCompact } from "uqr";
 import { syncConfig } from "./config.ts";
-import { briefError, isAuthError, messageToRow, midTypeOf } from "./convert.ts";
+import { briefError, chatMidOf, isAuthError, messageToRow, midTypeOf } from "./convert.ts";
 import { openWritable } from "./db.ts";
 import { FirestoreStore, newFirestore } from "./firestore-store.ts";
+import { ChatGate } from "./allowlist.ts";
+import { continuePurge } from "./purge.ts";
 import { LastMessageTracker, syncOnce, type OnceDeps } from "./once.ts";
 import { firestoreSecrets, fileSecrets, saveTokenSoon, type Secrets } from "./secrets.ts";
 import { SqliteStore, type Store } from "./store.ts";
@@ -131,8 +133,8 @@ async function listBoxIds(base: BaseClient): Promise<string[]> {
 }
 
 /** Per-run bookkeeping so that names are resolved once, only for what this run actually saw. */
-interface Ctx { st: Store; base: BaseClient; knownChats: Set<string>; senders: Set<string>; last: LastMessageTracker }
-const newCtx = (st: Store, base: BaseClient): Ctx => ({ st, base, knownChats: new Set(), senders: new Set(), last: new LastMessageTracker(st) });
+export interface Ctx { st: Store; base: BaseClient; knownChats: Set<string>; senders: Set<string>; last: LastMessageTracker; gate: ChatGate }
+export const newCtx = (st: Store, base: BaseClient): Ctx => ({ st, base, knownChats: new Set(), senders: new Set(), last: new LastMessageTracker(st), gate: new ChatGate(st) });
 
 async function resolveNames(base: BaseClient, st: Store, mids: string[]): Promise<void> {
   const todo = await st.missingContacts([...new Set(mids)].filter((m) => m.startsWith("u")));
@@ -176,22 +178,33 @@ async function syncDirectory(client: Client, st: Store): Promise<string[]> {
   return [...chats.keys()];
 }
 
-async function storeMessage(ctx: Ctx, raw: Message) {
-  const { row, decryptFailed } = await messageToRow(raw, ctx.base.profile!.mid, (m) => ctx.base.e2ee.decryptE2EEMessage(m));
-  if (!ctx.knownChats.has(row.chat_mid)) {
-    await ctx.st.ensureChat(row.chat_mid, midTypeOf(raw.toType));
-    ctx.knownChats.add(row.chat_mid);
+/** Stores a message only when its chat is on the allowlist. Other chats are never decrypted or stored: only the chat row and its last activity time are kept. */
+export async function storeMessage(ctx: Ctx, raw: Message) {
+  // copy first and synchronously: listen() decrypts the same object in place
+  const snap = { ...raw, contentMetadata: { ...raw.contentMetadata } } as Message;
+  const chatMid = chatMidOf(snap, ctx.base.profile!.mid);
+  let firstSeen = false;
+  if (!ctx.knownChats.has(chatMid)) {
+    firstSeen = await ctx.st.ensureChat(chatMid, midTypeOf(snap.toType)); // true only the very first time this chat is ever seen
+    ctx.knownChats.add(chatMid);
   }
+  if (!(await ctx.gate.allowed(chatMid))) {
+    const t = Number(snap.createdTime);
+    ctx.gate.noteActivity(chatMid, Number.isFinite(t) ? t : Date.now());
+    return { isNew: false, decryptFailed: false, skipped: true, firstSeen, chatMid, row: undefined };
+  }
+  const { row, decryptFailed } = await messageToRow(snap, ctx.base.profile!.mid, (m) => ctx.base.e2ee.decryptE2EEMessage(m));
   const isNew = await ctx.st.insertMessage(row);
   if (isNew) {
     ctx.senders.add(row.sender_mid);
     await ctx.last.note(row.created_at); // written with the next batch / heartbeat save, not per message
   }
-  return { isNew, decryptFailed, row };
+  return { isNew, decryptFailed, skipped: false, firstSeen, chatMid, row };
 }
 
 async function backfillChat(ctx: Ctx, mid: string): Promise<{ added: number; undecrypted: number }> {
   let added = 0, undecrypted = 0;
+  if (!(await ctx.gate.allowed(mid))) return { added, undecrypted }; // queued earlier, removed from the list since
   const msgs = await ctx.base.talk.getRecentMessagesV2({ messageBoxId: mid, messagesCount: BACKFILL_COUNT });
   for (const m of msgs) {
     const r = await storeMessage(ctx, m);
@@ -239,7 +252,7 @@ function listenUntilFailure(ctx: Ctx, client: Client, stopped: () => boolean): P
       chain = chain.then(() => p).then(async (r) => {
         received++;
         if (r.decryptFailed) undecryptable++;
-        if (r.isNew) await resolveNames(base, st, [r.row.sender_mid]);
+        if (r.isNew && r.row) await resolveNames(base, st, [r.row.sender_mid]);
       }).catch((e) => {
         if (isAuthError(e)) reject(e);
         else log(`event store failed: ${briefError(e)}`);
@@ -253,6 +266,7 @@ function listenUntilFailure(ctx: Ctx, client: Client, stopped: () => boolean): P
       try {
         await base.talk.getProfile(); // watchdog: confirms the token still works and LINE is reachable
         fails = 0;
+        await ctx.gate.flush().catch((e) => log(`activity flush failed (kept for the next heartbeat): ${briefError(e)}`)); // must not count as a watchdog failure
         await st.saveState({ heartbeat: String(Date.now()), ...ctx.last.take() });
         log(`heartbeat received=${received} undecryptable=${undecryptable} pusherErrors=${pusherErrors}`);
         received = undecryptable = pusherErrors = 0;
@@ -264,6 +278,7 @@ function listenUntilFailure(ctx: Ctx, client: Client, stopped: () => boolean): P
   }).finally(async () => {
     clearInterval(timer);
     ac.abort();
+    await ctx.gate.flush().catch(() => {});
     const rest = ctx.last.take();
     if (Object.keys(rest).length) await st.saveState(rest).catch(() => {}); // last_message_at is informational; do not mask the real error
   });
@@ -292,7 +307,8 @@ export async function run(): Promise<number> {
       await st.setState("last_error", "");
       await ensureNotifications(base);
       const ctx = newCtx(st, base);
-      await backfill(ctx, await syncDirectory(client, st));
+      await backfill(ctx, await ctx.gate.filter(await syncDirectory(client, st)));
+      await ctx.gate.flush().catch((e) => log(`activity flush failed (kept for later): ${briefError(e)}`));
       await st.saveState({ heartbeat: String(Date.now()), ...ctx.last.take() });
       backoff = 5_000;
       await listenUntilFailure(ctx, client, () => stopping);
@@ -319,6 +335,8 @@ export async function run(): Promise<number> {
 export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<number> {
   const { store: st } = rt;
   try {
+    // finish an interrupted purge of unreadable chats first (needs no LINE access), within a slice of this run's budget
+    await continuePurge(st, { deadline: startedAt + 15_000 }).catch((e) => log(`purge failed (retried next run): ${briefError(e)}`));
     if (await stillRevoked(rt)) {
       log("AUTH_REVOKED: waiting for a manual login (no LINE traffic)");
       return EXIT_AUTH_REVOKED;
@@ -333,7 +351,7 @@ export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<numb
       sync: (o) => base.talk.sync(o) as never,
       storeMessage: async (raw) => {
         const r = await storeMessage(ctx, raw);
-        return { isNew: r.isNew, decryptFailed: r.decryptFailed, chatMid: r.row.chat_mid };
+        return { isNew: r.isNew, decryptFailed: r.decryptFailed, chatMid: r.chatMid, skipped: r.skipped, firstSeen: r.firstSeen };
       },
       onChatEvent: async (mid) => {
         try {
@@ -344,7 +362,7 @@ export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<numb
           log(`chat refresh ${short(mid)} failed: ${briefError(e)}`);
         }
       },
-      listChats: () => syncDirectory(client, st),
+      listChats: async () => ctx.gate.filter(await syncDirectory(client, st)), // only allowed chats are queued for backfill
       backfillChat: async (mid) => ({ added: (await backfillChat(ctx, mid)).added }),
       fillNames: async (mids) => {
         for (const mid of mids) {
@@ -358,6 +376,7 @@ export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<numb
           }
         }
       },
+      beforeSave: () => ctx.gate.flush(),
       extraState: () => ctx.last.take(),
       now: Date.now,
       log,

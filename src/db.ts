@@ -27,6 +27,9 @@ export function openWritable(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
   db.exec(SCHEMA);
+  if (!(db.prepare("PRAGMA table_info(chats)").all() as { name: string }[]).some((c) => c.name === "last_activity_at")) {
+    db.exec("ALTER TABLE chats ADD COLUMN last_activity_at INTEGER"); // chats we know about but do not store (not on the allowlist)
+  }
   return db;
 }
 
@@ -78,19 +81,59 @@ export interface ChatSummary {
   message_count: number;
 }
 
-export function listChats(db: DatabaseSync, query?: string, limit = 200): ChatSummary[] {
+const marks = (n: number) => Array(n).fill("?").join(",");
+
+/** `readable`: only chats it accepts (undefined = all); applied before the limit */
+export function listChats(db: DatabaseSync, query?: string, limit = 200, readable?: (mid: string) => boolean): ChatSummary[] {
   const like = query ? `%${escapeLike(query)}%` : "%";
   // chats that only exist through messages (no chats row) are still listed
-  return db
+  return (db
     .prepare(
       `SELECT c.mid AS mid, c.name AS name, c.type AS type,
               (SELECT max(created_at) FROM messages m WHERE m.chat_mid = c.mid) AS last_message_at,
               (SELECT count(*) FROM messages m WHERE m.chat_mid = c.mid) AS message_count
        FROM chats c
        WHERE coalesce(c.name, '') LIKE ? ESCAPE '\\' OR c.mid LIKE ? ESCAPE '\\'
-       ORDER BY last_message_at DESC NULLS LAST LIMIT ?`,
+       ORDER BY last_message_at DESC NULLS LAST`,
     )
-    .all(like, like, limit) as unknown as ChatSummary[];
+    .all(like, like) as unknown as ChatSummary[])
+    .filter((c) => !readable || readable(c.mid))
+    .slice(0, limit);
+}
+
+export interface DirectoryChat {
+  mid: string; name: string | null; type: string | null;
+  last_activity_at: number | null; // newest message time seen (stored or not)
+  last_message_at: number | null; // newest STORED message
+  message_count: number; // stored messages
+}
+
+/** every chat we know about (stored or not) with its last activity, newest first; for the settings page */
+export function listDirectory(db: DatabaseSync): DirectoryChat[] {
+  return db.prepare(
+    `SELECT c.mid AS mid, c.name AS name, c.type AS type,
+            nullif(max(coalesce(c.last_activity_at, 0), coalesce((SELECT max(created_at) FROM messages m WHERE m.chat_mid = c.mid), 0)), 0) AS last_activity_at,
+            (SELECT max(created_at) FROM messages m WHERE m.chat_mid = c.mid) AS last_message_at,
+            (SELECT count(*) FROM messages m WHERE m.chat_mid = c.mid) AS message_count
+     FROM chats c ORDER BY last_activity_at DESC NULLS LAST, c.name`,
+  ).all() as unknown as DirectoryChat[];
+}
+
+export function touchChats(db: DatabaseSync, items: { mid: string; at: number }[]): void {
+  const st = db.prepare("UPDATE chats SET last_activity_at = max(coalesce(last_activity_at, 0), ?) WHERE mid = ?");
+  for (const i of items) st.run(i.at, i.mid);
+}
+
+export function countMessages(db: DatabaseSync, mids: string[]): Record<string, number> {
+  const out: Record<string, number> = Object.fromEntries(mids.map((m) => [m, 0]));
+  if (!mids.length) return out;
+  for (const r of db.prepare(`SELECT chat_mid, count(*) AS n FROM messages WHERE chat_mid IN (${marks(mids.length)}) GROUP BY chat_mid`).all(...mids) as { chat_mid: string; n: number }[]) out[r.chat_mid] = Number(r.n);
+  return out;
+}
+
+export function purgeChatMessages(db: DatabaseSync, mids: string[]): number {
+  if (!mids.length) return 0;
+  return Number(db.prepare(`DELETE FROM messages WHERE chat_mid IN (${marks(mids.length)})`).run(...mids).changes); // one statement: always finished
 }
 
 export interface MessageOut {
@@ -123,14 +166,20 @@ export function getMessages(
 
 export function searchMessages(
   db: DatabaseSync,
-  o: { keyword: string; chatMid?: string; since?: number; limit: number },
+  o: { keyword: string; chatMid?: string; since?: number; limit: number; readable?: (mid: string) => boolean },
 ): MessageOut[] {
-  return db
-    .prepare(
-      `${MSG_SELECT} WHERE m.text LIKE ? ESCAPE '\\' AND (? IS NULL OR m.chat_mid = ?) AND m.created_at >= ?
-       ORDER BY m.created_at DESC, m.id DESC LIMIT ?`,
-    )
-    .all(`%${escapeLike(o.keyword)}%`, o.chatMid ?? null, o.chatMid ?? null, o.since ?? 0, o.limit) as unknown as MessageOut[];
+  const stmt = db.prepare(
+    `${MSG_SELECT} WHERE m.text LIKE ? ESCAPE '\\' AND (? IS NULL OR m.chat_mid = ?) AND m.created_at >= ?
+     ORDER BY m.created_at DESC, m.id DESC`,
+  );
+  const out: MessageOut[] = [];
+  for (const r of stmt.iterate(`%${escapeLike(o.keyword)}%`, o.chatMid ?? null, o.chatMid ?? null, o.since ?? 0) as Iterable<unknown>) {
+    const m = r as MessageOut;
+    if (o.readable && !o.readable(m.chat_mid)) continue; // the same rule as everywhere else; applied before the limit
+    out.push(m);
+    if (out.length >= o.limit) break;
+  }
+  return out;
 }
 
 /** running_since older than this = the previous run was cut off (Cloud Run timeout / crash), not still running */
@@ -149,7 +198,6 @@ export interface Status {
   heartbeat_at: number | null;
   last_message_at: number | null;
   last_error: string | null;
-  counts: { chats: number; contacts: number; messages: number };
   once: {
     last_run_at: number | null; last_run_ms: number | null; ops_count: number | null; new_messages: number | null;
     last_run_gap: boolean | null; last_gap_at: number | null; talk_revision: string | null; backfill_left: number;
@@ -157,7 +205,6 @@ export interface Status {
 }
 
 export function getStatus(db: DatabaseSync): Status {
-  const n = (t: string) => Number((db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n);
   const num = (k: string) => {
     const v = getState(db, k);
     return v == null || v === "" ? null : Number(v);
@@ -167,7 +214,6 @@ export function getStatus(db: DatabaseSync): Status {
     heartbeat_at: num("heartbeat"),
     last_message_at: num("last_message_at"),
     last_error: getState(db, "last_error") || null,
-    counts: { chats: n("chats"), contacts: n("contacts"), messages: n("messages") },
     once: {
       last_run_at: num("last_run_at"), last_run_ms: num("last_run_ms"), ops_count: num("ops_count"), new_messages: num("new_messages"),
       last_run_gap: getState(db, "last_run_gap") == null ? null : getState(db, "last_run_gap") === "1",

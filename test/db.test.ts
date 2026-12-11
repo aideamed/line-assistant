@@ -24,7 +24,7 @@ function seeded() {
 test("insertMessage dedups by id", () => {
   const db = seeded();
   assert.equal(insertMessage(db, mk("1", "c1", 1_000, "changed")), false);
-  assert.equal(getStatus(db).counts.messages, 4);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM messages").get() as { n: number }).n, 4);
   assert.equal(getMessages(db, { chatMid: "c1", limit: 10 })[0].text, "hello world");
 });
 
@@ -61,7 +61,6 @@ test("getStatus reads sync_state", () => {
   const s = getStatus(db);
   assert.equal(s.heartbeat_at, 123);
   assert.equal(s.last_error, "AUTH_REVOKED");
-  assert.deepEqual(s.counts, { chats: 2, contacts: 1, messages: 4 });
   assert.equal(s.once.backfill_left, 0);
 });
 

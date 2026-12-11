@@ -1,9 +1,9 @@
 // Storage seam: SQLite for local dev / Docker, Firestore for Cloud Run. Only plain data, no LINE code.
 import type { DatabaseSync } from "node:sqlite";
 import * as q from "./db.ts";
-import type { ChatSummary, MessageOut, MessageRow, Status } from "./db.ts";
+import type { ChatSummary, DirectoryChat, MessageOut, MessageRow, Status } from "./db.ts";
 
-export type { ChatSummary, MessageOut, MessageRow, Status };
+export type { ChatSummary, DirectoryChat, MessageOut, MessageRow, Status };
 
 export interface SearchOut { rows: MessageOut[]; scope: string }
 
@@ -13,8 +13,8 @@ export interface Store {
   /** several keys, atomically */
   saveState(kv: Record<string, string>): Promise<void>;
   upsertChat(mid: string, name: string | null, type: string): Promise<void>;
-  /** create the chat row (no name) only if it does not exist */
-  ensureChat(mid: string, type: string): Promise<void>;
+  /** create the chat row (no name) only if it does not exist; true when it was created now */
+  ensureChat(mid: string, type: string): Promise<boolean>;
   chatName(mid: string): Promise<string | null>;
   upsertContact(mid: string, displayName: string): Promise<void>;
   contactName(mid: string): Promise<string | null>;
@@ -22,9 +22,18 @@ export interface Store {
   missingContacts(mids: string[]): Promise<string[]>;
   /** dedup by message id; true when a new row was stored */
   insertMessage(m: MessageRow): Promise<boolean>;
-  listChats(query?: string): Promise<ChatSummary[]>;
+  /** `readable`: only chats it accepts (undefined = all), applied before the 200-chat limit */
+  listChats(query?: string, readable?: (mid: string) => boolean): Promise<ChatSummary[]>;
   getMessages(o: { chatMid: string; since?: number; until?: number; limit: number }): Promise<MessageOut[]>;
-  searchMessages(o: { keyword: string; chatMid?: string; since?: number; limit: number }): Promise<SearchOut>;
+  searchMessages(o: { keyword: string; chatMid?: string; since?: number; limit: number; readable?: (mid: string) => boolean }): Promise<SearchOut>;
+  /** every known chat (stored or not) with its last activity; settings page */
+  listDirectory(): Promise<DirectoryChat[]>;
+  /** raise the last-activity time of chats whose messages are not stored */
+  touchChats(items: { mid: string; at: number }[]): Promise<void>;
+  /** stored messages per chat */
+  countMessages(mids: string[]): Promise<Record<string, number>>;
+  /** delete the stored messages of these chats (batched), keep the chat counters right; stops after the batch that crosses `deadline` (finished=false) */
+  purgeChatMessages(mids: string[], deadline?: number): Promise<{ deleted: number; finished: boolean }>;
   getStatus(): Promise<Status>;
   close(): Promise<void>;
 }
@@ -41,7 +50,7 @@ export class SqliteStore implements Store {
   }
   async upsertChat(mid: string, name: string | null, type: string) { q.upsertChat(this.db, mid, name, type); }
   async ensureChat(mid: string, type: string) {
-    this.db.prepare("INSERT INTO chats (mid, name, type, updated_at) VALUES (?, NULL, ?, ?) ON CONFLICT(mid) DO NOTHING").run(mid, type, Date.now());
+    return Number(this.db.prepare("INSERT INTO chats (mid, name, type, updated_at) VALUES (?, NULL, ?, ?) ON CONFLICT(mid) DO NOTHING").run(mid, type, Date.now()).changes) > 0;
   }
   async chatName(mid: string) {
     return (this.db.prepare("SELECT name FROM chats WHERE mid=?").get(mid) as { name: string | null } | undefined)?.name ?? null;
@@ -55,7 +64,11 @@ export class SqliteStore implements Store {
     return mids.filter((m) => !known.has(m));
   }
   async insertMessage(m: MessageRow) { return q.insertMessage(this.db, m); }
-  async listChats(query?: string) { return q.listChats(this.db, query); }
+  async listChats(query?: string, readable?: (mid: string) => boolean) { return q.listChats(this.db, query, 200, readable); }
+  async listDirectory() { return q.listDirectory(this.db); }
+  async touchChats(items: { mid: string; at: number }[]) { q.touchChats(this.db, items); }
+  async countMessages(mids: string[]) { return q.countMessages(this.db, mids); }
+  async purgeChatMessages(mids: string[], _deadline?: number) { return { deleted: q.purgeChatMessages(this.db, mids), finished: true }; }
   async getMessages(o: Parameters<Store["getMessages"]>[0]) { return q.getMessages(this.db, o); }
   async searchMessages(o: Parameters<Store["searchMessages"]>[0]) {
     return { rows: q.searchMessages(this.db, o), scope: "all stored messages" };

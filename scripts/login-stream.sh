@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sourced by deploy.sh. Renders the server's login SSE stream (read from stdin) in the terminal.
 # Returns: 0 logged in (the 'progress' event already means the phone confirmed; the first sync is only running), 1 login failed,
-# 2 stream ended before the login was confirmed (timeout / dropped), 3 another login is in progress, 4 the server is syncing right now.
+# 2 stream ended before the login was confirmed (timeout / dropped), 3 another login is in progress, 4 the server is syncing right now, 5 the settings are being saved.
 
 json_field() { # json_field '<json>' <field>  -> decoded value (newlines kept)
   python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2], ""); print(v if isinstance(v, str) else json.dumps(v))' "$1" "$2"
@@ -35,7 +35,8 @@ render_login_stream() {
       "event:"*) event="${line#event:}"; event="${event# }" ;;
       "data:"*) text="${line#data:}"; text="${text# }"
                 if [[ ${have_data} -eq 1 ]]; then data+=$'\n'"${text}"; else data="${text}"; have_data=1; fi ;;
-      "busy-sync") result=4 ;;                  # the server answers a second login attempt with one of these words
+      "busy-sync") result=4 ;;
+      "busy-settings") result=5 ;;                  # the server answers a second login attempt with one of these words
       "busy"|"busy-login") result=3 ;;
       *) ;;
     esac

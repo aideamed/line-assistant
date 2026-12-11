@@ -42,6 +42,7 @@ test("stream parser: fail event -> 1; stream that ends without a result -> 2; se
   assert.equal(render("busy").code, 3);
   assert.equal(render("busy-login").code, 3);
   assert.equal(render("busy-sync").code, 4);
+  assert.equal(render("busy-settings").code, 5);
 });
 
 test("stream parser: 'progress' means logged in -> 0 even if the stream ends before 'done' (first sync cut off by the curl timeout)", () => {
