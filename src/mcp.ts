@@ -87,7 +87,7 @@ export function buildServer(store: () => Store): McpServer {
   });
 
   s.registerTool("sync_status", {
-    description: "Sync health: whether a sync is running right now (running / running_since; stale_run_since means the previous run was cut off), last heartbeat, last message time, last error, counts of readable chats and their stored messages, and the last sync run (time, duration, ops, new messages, gap flag, backfill queue). Heartbeat older than a few minutes means the sync service is not running or lost its LINE connection.",
+    description: "Sync health: whether a sync is running right now (running / running_since; stale_run_since means the previous run was cut off), last heartbeat, last message time, last error, counts of readable chats and their stored messages, and the last sync run (time, duration, ops, new messages, gap flag, backfill queue). LINE is contacted only at irregular intervals (by day mostly every 6-35 minutes, sometimes up to 2 hours; rarely during the night; once.next_contact_at), so new messages can take that long to appear. Heartbeat older than a few minutes means the sync service is not running.",
     inputSchema: {},
   }, guard(async () => {
     const st = await store().getStatus();
@@ -101,7 +101,7 @@ export function buildServer(store: () => Store): McpServer {
       running: st.running, running_since: fmtTime(st.running_since), stale_run_since: fmtTime(st.stale_run_since),
       heartbeat_at: fmtTime(st.heartbeat_at), last_message_at: fmtTime(st.last_message_at), last_error: st.last_error,
       counts: { chats: readable.length, messages: readable.reduce((a, c) => a + c.message_count, 0) },
-      once: { ...o, last_run_at: fmtTime(o.last_run_at), last_gap_at: fmtTime(o.last_gap_at) },
+      once: { ...o, last_run_at: fmtTime(o.last_run_at), last_gap_at: fmtTime(o.last_gap_at), next_contact_at: fmtTime(o.next_contact_at) },
     };
   }));
   return s;

@@ -88,7 +88,7 @@ test("list_chats / get_messages / search_messages / sync_status return the seede
 
   const st = await call(c, "sync_status", {});
   assert.deepEqual(st.data, { list_mode: "allow", allowed_chats: 1, purge_pending: 0, running: false, running_since: null, stale_run_since: null, heartbeat_at: "2026-12-11 08:02:00+08:00", last_message_at: null, last_error: null, counts: { chats: 1, messages: 2 },
-    once: { last_run_at: null, last_run_ms: null, ops_count: null, new_messages: null, last_run_gap: null, last_gap_at: null, talk_revision: null, backfill_left: 0 } });
+    once: { last_run_at: null, last_run_ms: null, ops_count: null, new_messages: null, last_run_gap: null, last_gap_at: null, talk_revision: null, backfill_left: 0, next_contact_at: null } });
 
   const bad = await call(c, "get_messages", { chat_mid: "c1", since: "garbage" });
   assert.equal(bad.isError, true);

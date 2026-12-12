@@ -42,7 +42,7 @@ render_login_stream() {
     esac
   done
   if [[ ${logged} -eq 1 ]]; then
-    printf '\n已登入 LINE。第一次同步還在背景進行，之後每 5 分鐘會自動接續。\n'
+    printf '\n已登入 LINE。第一次同步還在背景進行，之後會在不固定的時間自動接續（白天大多 6～35 分鐘一次）。\n'
     return 0
   fi
   return "${result}"

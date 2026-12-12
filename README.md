@@ -89,7 +89,7 @@ One Cloud Run service `line-assistant` (asia-east1, request-based billing, min 0
 
 | Route | Purpose |
 | --- | --- |
-| `POST /tasks/sync` | Cloud Scheduler every 5 min, header `X-Sync-Secret`; runs `sync once` (50 s budget). 403 on a wrong secret, 409 if one is already running. |
+| `POST /tasks/sync` | Cloud Scheduler every minute, header `X-Sync-Secret`; runs `sync once` (50 s budget) only when LINE is due (`next_contact_at`, `src/pace.ts`: no fixed rhythm — day gaps mostly 6-35 min with a 15 % tail of 45-120 min, quiet hours that move every day, a random second inside the minute), otherwise just bumps the heartbeat with no LINE traffic. Each contact skips `getProfile` (stored profile bound to the token), checks the notification setting at most daily, and backfills 5-20 chats, one at a time. `sync once` from the CLI is not paced. 403 on a wrong secret, 409 if one is already running. |
 | `/mcp/<MCP_PATH_SECRET>` | MCP for Claude web custom connectors (the URL is the key). |
 | `/mcp` + `Authorization: Bearer <MCP_TOKEN>` | MCP for Claude Code. |
 | `GET /login/<LOGIN_SECRET>/events` | The same login as an SSE stream: events `qr` (SVG), `qr_text` (half-block QR for terminals), `pin`, `progress`, `done`, `fail`. `deploy.sh` reads this and prints the QR in the terminal. |

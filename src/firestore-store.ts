@@ -229,6 +229,7 @@ export class FirestoreStore implements Store {
         last_run_at: num("last_run_at"), last_run_ms: num("last_run_ms"), ops_count: num("ops_count"), new_messages: num("new_messages"),
         last_run_gap: s.last_run_gap == null ? null : s.last_run_gap === "1", last_gap_at: num("last_gap_at"),
         talk_revision: s.talk_revision ?? null, backfill_left: (JSON.parse(s.backfill_pending || "[]") as unknown[]).length,
+        next_contact_at: num("next_contact_at"),
       },
     };
   }

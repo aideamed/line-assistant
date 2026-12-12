@@ -201,6 +201,7 @@ export interface Status {
   once: {
     last_run_at: number | null; last_run_ms: number | null; ops_count: number | null; new_messages: number | null;
     last_run_gap: boolean | null; last_gap_at: number | null; talk_revision: string | null; backfill_left: number;
+    next_contact_at: number | null;
   };
 }
 
@@ -219,6 +220,7 @@ export function getStatus(db: DatabaseSync): Status {
       last_run_gap: getState(db, "last_run_gap") == null ? null : getState(db, "last_run_gap") === "1",
       last_gap_at: num("last_gap_at"), talk_revision: getState(db, "talk_revision"),
       backfill_left: (JSON.parse(getState(db, "backfill_pending") || "[]") as unknown[]).length,
+      next_contact_at: num("next_contact_at"),
     },
   };
 }

@@ -91,8 +91,8 @@ done
 URL="$(gcloud run services describe "${SERVICE}" --region="${REGION}" --format='value(status.url)')"
 
 # 6) 排程 ---------------------------------------------------------------------
-say "步驟 6/8：設定每 5 分鐘自動同步"
-SCHED_ARGS=(--location="${REGION}" --schedule="*/5 * * * *" --time-zone="Asia/Taipei" --uri="${URL}/tasks/sync"
+say "步驟 6/8：設定自動同步（不固定時間連 LINE）"
+SCHED_ARGS=(--location="${REGION}" --schedule="* * * * *" --time-zone="Asia/Taipei" --uri="${URL}/tasks/sync"
   --http-method=POST --update-headers="X-Sync-Secret=${SYNC_SECRET}" --attempt-deadline=300s --max-retry-attempts=0 --quiet)
 if gcloud scheduler jobs describe "${JOB}" --location="${REGION}" >/dev/null 2>&1; then
   gcloud scheduler jobs update http "${JOB}" "${SCHED_ARGS[@]}" >/dev/null

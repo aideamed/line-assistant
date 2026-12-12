@@ -65,7 +65,7 @@ const CHAT_OPS = new Set(["CREATE_CHAT", "UPDATE_CHAT", "NOTIFIED_UPDATE_CHAT", 
 const big = (v: string | null): bigint => (v ? BigInt(v) : 0n);
 const maxRev = (a: bigint, b: Rev | undefined): bigint => (b != null && BigInt(b) > a ? BigInt(b) : a);
 
-async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: number; budgetMs?: number; backfillConcurrency?: number } = {}): Promise<OnceResult> {
+async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: number; budgetMs?: number; backfillConcurrency?: number; backfillPerRun?: number } = {}): Promise<OnceResult> {
   const startedAt = opts.startedAt ?? deps.now();
   const deadline = startedAt + (opts.budgetMs ?? 50_000);
   const left = () => deadline - deps.now();
@@ -138,9 +138,12 @@ async function syncOnceInner(st: Store, deps: OnceDeps, opts: { startedAt?: numb
   }
   // backfill queue survives across runs, so a big first run finishes over several invocations
   const pending: string[] = JSON.parse((await st.getState("backfill_pending")) || "[]");
-  const conc = opts.backfillConcurrency ?? 5;
-  while (pending.length && left() > 0) {
-    const batch = pending.slice(0, conc);
+  // a few chats per run, one at a time: a burst of history requests from a new device stands out
+  const conc = opts.backfillConcurrency ?? 1;
+  let budget = opts.backfillPerRun ?? 15;
+  while (pending.length && left() > 0 && budget > 0) {
+    const batch = pending.slice(0, Math.min(conc, budget));
+    budget -= batch.length;
     await Promise.all(batch.map(async (mid) => {
       try {
         r.newMessages += (await deps.backfillChat(mid)).added;

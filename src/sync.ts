@@ -12,6 +12,7 @@ import { FirestoreStore, newFirestore } from "./firestore-store.ts";
 import { ChatGate } from "./allowlist.ts";
 import { continuePurge } from "./purge.ts";
 import { LastMessageTracker, syncOnce, type OnceDeps } from "./once.ts";
+import { backfillPerRun, jitter, nextGap } from "./pace.ts";
 import { firestoreSecrets, fileSecrets, saveTokenSoon, type Secrets } from "./secrets.ts";
 import { SqliteStore, type Store } from "./store.ts";
 
@@ -52,9 +53,12 @@ export async function performLogin(rt: Runtime, cb: LoginCallbacks): Promise<{ d
   base.on("pincall", cb.onPin);
   await base.loginProcess.login({ qr: true });
   if (!base.authToken) throw new Error("login finished without an auth token");
+  // forget the previous account's profile BEFORE the new token is saved: a failed write can never pair an old mid with a new token
+  await rt.store.saveState({ profile_fp: "" });
   await storage.set("authToken", base.authToken);
   await rt.secrets.flush();
-  await rt.store.saveState({ last_error: "", logged_in: "1" });
+  // empty next_contact_at / notif_checked_at = contact and check on the next run
+  await rt.store.saveState({ last_error: "", logged_in: "1", next_contact_at: "", notif_checked_at: "", ...profileState(base) });
   return { displayName: base.profile?.displayName ?? "(unknown)", mid: base.profile?.mid ?? "" };
 }
 
@@ -70,13 +74,24 @@ export async function login(): Promise<void> {
   await rt.store.close();
 }
 
-/** Restore the session from the saved token (login with the saved token validates it via getProfile). */
+/** own profile kept in state, bound to the token it was read with */
+const profileState = (base: BaseClient) => ({
+  profile_mid: base.profile?.mid ?? "", profile_name: base.profile?.displayName ?? "", profile_fp: fingerprint(base.authToken ?? null),
+});
+
+/** Restore the session from the saved token. With a stored profile for THIS token there is no getProfile call: the first
+ *  real request (talk.sync) is what tells us whether LINE still accepts it. Otherwise (new or refreshed token) getProfile once. */
 async function connectSaved(rt: Runtime): Promise<{ base: BaseClient; client: Client }> {
   const token = await rt.secrets.token();
   if (!token) throw Object.assign(new Error("no saved token; run `sync login`"), { type: "NotAuthorized" });
   const base = new BaseClient({ device: DEVICE, storage: rt.secrets.storage });
   base.on("update:authtoken", (t) => saveTokenSoon(base.storage, t, log));
-  await base.loginProcess.login({ authToken: token });
+  const st = rt.store;
+  const [mid, name, fp] = [await st.getState("profile_mid"), await st.getState("profile_name"), await st.getState("profile_fp")];
+  const known = !!mid && !!name && fp === fingerprint(token);
+  if (known) base.profile = { mid, displayName: name } as NonNullable<BaseClient["profile"]>;
+  await base.loginProcess.login({ authToken: token, skipCheck: known });
+  if (!known) await st.saveState(profileState(base));
   return { base, client: new Client(base) };
 }
 
@@ -332,7 +347,8 @@ export async function run(): Promise<number> {
 }
 
 /** One bounded catch-up pass (<= 50s). Returns 0 ok, 1 error, 3 AUTH_REVOKED. Used by `sync once` and POST /tasks/sync. */
-export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<number> {
+export async function runOnce(rt: Runtime, startedAt = Date.now(), rand: () => number = Math.random, o: { paced?: boolean } = {}): Promise<number> {
+  const paced = o.paced ?? true;
   const { store: st } = rt;
   try {
     // finish an interrupted purge of unreadable chats first (needs no LINE access), within a slice of this run's budget
@@ -341,11 +357,26 @@ export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<numb
       log("AUTH_REVOKED: waiting for a manual login (no LINE traffic)");
       return EXIT_AUTH_REVOKED;
     }
+    const next = Number(await st.getState("next_contact_at")) || 0;
+    if (paced && Date.now() < next) {
+      await st.setState("heartbeat", String(Date.now())); // the service is alive, it just is not LINE's turn yet
+      log(`paced: next LINE contact ${new Date(next).toISOString()} (no LINE traffic)`);
+      return 0;
+    }
+    if (paced && next) { // not right after a login (the login page is waiting) and not for the CLI
+      await st.setState("running_since", new Date().toISOString()); // sync_status shows the run while it waits (the server already answers busy)
+      await sleep(jitter(rand));
+      startedAt = Date.now();
+    }
+    // set before contacting: an error then waits for the next slot instead of retrying every minute
+    await st.setState("next_contact_at", String(Date.now() + nextGap(Date.now(), rand)));
     const { base, client } = await connectSaved(rt);
-    log(`logged in as mid ${short(base.profile!.mid)}...`);
-    // saved token still works = logged in (also backfills the flag for deployments made before it existed)
-    if ((await st.getState("logged_in")) !== "1") await st.saveState({ logged_in: "1" });
-    await ensureNotifications(base); // every run: listening/polling can flip the phone's push setting back
+    log(`connected as mid ${short(base.profile!.mid)}...`);
+    if ((await st.getState("logged_in")) !== "1") await st.saveState({ logged_in: "1" }); // flag backfill for deployments made before it existed
+    if (Number(await st.getState("notif_checked_at") || 0) < Date.now() - 86_400_000) {
+      await ensureNotifications(base); // at most once a day: polling can flip the phone's push setting back
+      await st.setState("notif_checked_at", String(Date.now()));
+    }
     const ctx = newCtx(st, base);
     const deps: OnceDeps = {
       sync: (o) => base.talk.sync(o) as never,
@@ -381,7 +412,7 @@ export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<numb
       now: Date.now,
       log,
     };
-    const r = await syncOnce(st, deps, { startedAt });
+    const r = await syncOnce(st, deps, { startedAt, backfillPerRun: backfillPerRun(rand) });
     await resolveNames(base, st, [...ctx.senders]);
     log(`once: ops=${r.opsCount} new=${r.newMessages} undecryptable=${r.undecryptable} firstRun=${r.firstRun} gap=${r.gap} backfilled=${r.backfilled} backfillLeft=${r.backfillLeft} truncated=${r.truncated} ms=${r.ms}`);
     return 0;
@@ -398,5 +429,5 @@ export async function runOnce(rt: Runtime, startedAt = Date.now()): Promise<numb
 /** `sync once` CLI. */
 export async function once(): Promise<number> {
   const rt = await openRuntime();
-  try { return await runOnce(rt); } finally { await rt.store.close(); }
+  try { return await runOnce(rt, Date.now(), Math.random, { paced: false }); } finally { await rt.store.close(); } // manual run: now
 }

@@ -140,7 +140,7 @@ go.onclick=()=>{
     const p=document.getElementById('pinbox'); if(p)p.innerHTML='<div class="box">手機上出現輸入視窗時，請輸入這組數字：</div><div id="pin">'+d.pin+'</div>'});
   es.addEventListener('progress',e=>{box(JSON.parse(e.data).text)});
   es.addEventListener('done',e=>{done=true;es.close();const d=JSON.parse(e.data);
-    box('已完成。登入帳號：<b>'+d.displayName.replace(/[<>&]/g,'')+'</b><br>下一步：請到設定頁決定 AI 可以讀哪些聊天室（白名單或黑名單；設定之前，AI 讀不到任何聊天室）。之後每 5 分鐘會自動同步。<p style="text-align:center"><a class="btn" href="'+location.pathname.replace('/login/','/settings/').replace(/\\/$/,'')+'">前往設定頁</a></p>','ok')});
+    box('已完成。登入帳號：<b>'+d.displayName.replace(/[<>&]/g,'')+'</b><br>下一步：請到設定頁決定 AI 可以讀哪些聊天室（白名單或黑名單；設定之前，AI 讀不到任何聊天室）。之後會在不固定的時間自動同步（白天大多 6～35 分鐘一次、偶爾更久，深夜很少）。<p style="text-align:center"><a class="btn" href="'+location.pathname.replace('/login/','/settings/').replace(/\\/$/,'')+'">前往設定頁</a></p>','ok')});
   es.addEventListener('fail',e=>{done=true;es.close();box('登入沒有成功：'+JSON.parse(e.data).message.replace(/[<>&]/g,'')+'<br>請重新整理頁面再試一次。','err')});
   es.onerror=()=>{if(!done){es.close();box('連線中斷了。請重新整理頁面再試一次。','err')}};
 };

@@ -271,7 +271,7 @@ $('save').onclick=async()=>{
     t+='\\n\\n刪除後無法復原。確定要儲存嗎？';
     if(!confirm(t)){note('已取消，沒有改變任何設定。');return}
     const r=await post('/save',{token:p.token});
-    note('已儲存（'+MODE[r.mode]+'）。目前有 '+r.readable+' 個聊天室可被 AI 讀取（新增 '+r.added+'、移除 '+r.removed+'，刪除已存訊息 '+r.deleted_messages+' 則）。新加入的聊天室會在 5 分鐘內開始讀取過去的訊息。'+(r.purge_left?' 還有 '+r.purge_left+' 個聊天室的已存訊息尚未刪完，系統會在下一次同步時接著刪（這段時間 AI 仍然讀不到它們）。':''),'ok');
+    note('已儲存（'+MODE[r.mode]+'）。目前有 '+r.readable+' 個聊天室可被 AI 讀取（新增 '+r.added+'、移除 '+r.removed+'，刪除已存訊息 '+r.deleted_messages+' 則）。新加入的聊天室會在之後幾次同步中陸續讀取過去的訊息（白天大多 6～35 分鐘一次，每次讀一小批）。'+(r.purge_left?' 還有 '+r.purge_left+' 個聊天室的已存訊息尚未刪完，系統會在下一次同步時接著刪（這段時間 AI 仍然讀不到它們）。':''),'ok');
   }catch(e){note('儲存失敗：'+e.message,'err')}
   finally{$('save').disabled=false}
 };
