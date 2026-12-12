@@ -53,8 +53,7 @@ export async function performLogin(rt: Runtime, cb: LoginCallbacks): Promise<{ d
   base.on("pincall", cb.onPin);
   await base.loginProcess.login({ qr: true });
   if (!base.authToken) throw new Error("login finished without an auth token");
-  // forget the previous account's profile BEFORE the new token is saved: a failed write can never pair an old mid with a new token
-  await rt.store.saveState({ profile_fp: "" });
+  // the stored profile is bound to the token fingerprint, so a new token never reuses an older account's mid
   await storage.set("authToken", base.authToken);
   await rt.secrets.flush();
   // empty next_contact_at / notif_checked_at = contact and check on the next run
@@ -349,6 +348,7 @@ export async function run(): Promise<number> {
 /** One bounded catch-up pass (<= 50s). Returns 0 ok, 1 error, 3 AUTH_REVOKED. Used by `sync once` and POST /tasks/sync. */
 export async function runOnce(rt: Runtime, startedAt = Date.now(), rand: () => number = Math.random, o: { paced?: boolean } = {}): Promise<number> {
   const paced = o.paced ?? true;
+  let setRunning = false;
   const { store: st } = rt;
   try {
     // finish an interrupted purge of unreadable chats first (needs no LINE access), within a slice of this run's budget
@@ -359,12 +359,14 @@ export async function runOnce(rt: Runtime, startedAt = Date.now(), rand: () => n
     }
     const next = Number(await st.getState("next_contact_at")) || 0;
     if (paced && Date.now() < next) {
-      await st.setState("heartbeat", String(Date.now())); // the service is alive, it just is not LINE's turn yet
+      // the service is alive, it just is not LINE's turn yet; a failed write here must not replace the real last_error
+      await st.setState("heartbeat", String(Date.now())).catch((e) => log(`heartbeat write failed: ${briefError(e)}`));
       log(`paced: next LINE contact ${new Date(next).toISOString()} (no LINE traffic)`);
       return 0;
     }
     if (paced && next) { // not right after a login (the login page is waiting) and not for the CLI
       await st.setState("running_since", new Date().toISOString()); // sync_status shows the run while it waits (the server already answers busy)
+      setRunning = true; // cleared in finally if we fail before syncOnce takes over
       await sleep(jitter(rand));
       startedAt = Date.now();
     }
@@ -374,7 +376,16 @@ export async function runOnce(rt: Runtime, startedAt = Date.now(), rand: () => n
     log(`connected as mid ${short(base.profile!.mid)}...`);
     if ((await st.getState("logged_in")) !== "1") await st.saveState({ logged_in: "1" }); // flag backfill for deployments made before it existed
     if (Number(await st.getState("notif_checked_at") || 0) < Date.now() - 86_400_000) {
-      await ensureNotifications(base); // at most once a day: polling can flip the phone's push setting back
+      // at most once a day: polling can flip the phone's push setting back; also picks up a changed display name.
+      // A failure here must not stop the sync: log it and try again tomorrow.
+      try {
+        await ensureNotifications(base);
+        base.profile = await base.talk.getProfile();
+        await st.saveState(profileState(base));
+      } catch (e) {
+        if (isAuthError(e)) throw e;
+        log(`daily check failed (retried tomorrow): ${briefError(e)}`);
+      }
       await st.setState("notif_checked_at", String(Date.now()));
     }
     const ctx = newCtx(st, base);
@@ -422,6 +433,7 @@ export async function runOnce(rt: Runtime, startedAt = Date.now(), rand: () => n
     log(`error: ${briefError(e)}`);
     return 1;
   } finally {
+    if (setRunning) await st.setState("running_since", "").catch(() => {}); // syncOnce clears it too; this covers failures before it
     await rt.secrets.flush();
   }
 }
@@ -429,5 +441,6 @@ export async function runOnce(rt: Runtime, startedAt = Date.now(), rand: () => n
 /** `sync once` CLI. */
 export async function once(): Promise<number> {
   const rt = await openRuntime();
-  try { return await runOnce(rt, Date.now(), Math.random, { paced: false }); } finally { await rt.store.close(); } // manual run: now
+  // manual run: contact LINE now. From cron set SYNC_PACED=1, otherwise cron gives LINE a fixed rhythm.
+  try { return await runOnce(rt, Date.now(), Math.random, { paced: process.env.SYNC_PACED === "1" }); } finally { await rt.store.close(); }
 }

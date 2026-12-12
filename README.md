@@ -38,8 +38,9 @@ Node 24 runs the TypeScript directly (type stripping); there is no build step.
 
 ## Local trial on a Mac (`sync once`)
 
-`sync once` is the cron/serverless-friendly mode: one bounded pass (50 s max), no long-lived connection. It logs in from
-the saved token, checks the notification setting (every run), then asks LINE for everything after the stored operation
+`sync once` is the cron/serverless-friendly mode: one bounded pass (50 s max), no long-lived connection. It restores the
+session from the saved token (no getProfile while the stored profile matches the token), checks the notification setting at
+most once a day, then asks LINE for everything after the stored operation
 revision (`talk.sync`) and stores new messages. Progress (`talk_revision`, `talk_global_rev`, `talk_individual_rev`) is saved
 only after each batch's rows are written, so a crash just re-reads that batch (dedup by message id).
 
@@ -48,7 +49,8 @@ npm ci
 export STATE_DIR=~/.config/aidea/line-personal      # created 700 by `sync login`; must stay 700
 node src/main.ts sync login                         # QR in the terminal; scan with the phone, enter the PIN, confirm the display name
 node src/main.ts sync once                          # first run: directory + backfill; later runs: only new operations
-node src/main.ts sync once                          # run again / from cron; exit 0 ok, 1 error, 3 AUTH_REVOKED
+node src/main.ts sync once                          # run again now; exit 0 ok, 1 error, 3 AUTH_REVOKED
+# from cron: SYNC_PACED=1 every minute, so LINE sees irregular contacts (src/pace.ts) instead of a fixed rhythm
 MCP_TOKEN=dev PORT=8771 node src/main.ts mcp serve # optional: query it, sync_status shows the last run
 sqlite3 $STATE_DIR/db/line.db "select key,value from sync_state"
 ```

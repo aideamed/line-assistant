@@ -69,3 +69,11 @@ test("backfill: at most 15 chats per run by default, one at a time", async () =>
   assert.equal(r.backfillLeft, 25);
   assert.equal(maxInFlight, 1);
 });
+
+test("a due paced run that fails before syncOnce (here: no token) leaves running_since empty", async () => {
+  const store = newStore();
+  setState(store.db, "next_contact_at", String(Date.now() - 1));
+  assert.equal(await runOnce({ store, secrets: noToken }, Date.now(), () => 0), EXIT_AUTH_REVOKED); // rand 0 = no jitter wait
+  assert.equal(getState(store.db, "running_since") ?? "", "");
+  assert.ok(Number(getState(store.db, "next_contact_at")) > Date.now());
+});
